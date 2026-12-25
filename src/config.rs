@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub favorite_stations: Vec<RadioStation>,
     #[serde(default)]
     pub ytm_save_session: bool,
+    pub discord_rpc_enabled: bool,
+    pub discord_rpc_client_id: String,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -78,6 +80,8 @@ impl Default for AppConfig {
             output_mode: OutputMode::Shared,
             favorite_stations: Vec::new(),
             ytm_save_session: false,
+            discord_rpc_enabled: false,
+            discord_rpc_client_id: String::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -218,6 +222,8 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         zen_hands,
         transition_particles,
         favorite_stations,
+        discord_rpc_enabled,
+        discord_rpc_client_id,
     );
     let current_output = (&current.audio_device, current.output_mode);
     let previous_output = (&previous.audio_device, previous.output_mode);
@@ -706,5 +712,26 @@ mod phase_two_tests {
             assert_eq!(serialized["visualizer_mode"], "Bars");
             assert_eq!(serialized["future_setting"], 7);
         }
+    }
+
+    #[test]
+    fn discord_config_round_trips_and_merges() {
+        let baseline = AppConfig::default();
+        assert!(!baseline.discord_rpc_enabled);
+        assert!(baseline.discord_rpc_client_id.is_empty());
+
+        let mut saved = baseline.clone();
+        saved.discord_rpc_client_id = "123456789012345678".into();
+        let mut current = baseline.clone();
+        current.discord_rpc_enabled = true;
+
+        assert!(merge_config_changes(&mut saved, &baseline, &current));
+        assert!(saved.discord_rpc_enabled);
+        assert_eq!(saved.discord_rpc_client_id, "123456789012345678");
+
+        let json = serde_json::to_string(&saved).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(decoded.discord_rpc_enabled);
+        assert_eq!(decoded.discord_rpc_client_id, "123456789012345678");
     }
 }

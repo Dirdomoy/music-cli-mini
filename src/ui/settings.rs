@@ -1,7 +1,10 @@
 use crate::app::App;
 use crate::app::ytm_account::AccountAction;
+use crate::core::discord_rpc::valid_client_id;
 use crate::core::types::IconSet;
 use crate::ui::hitboxes::{HitAction, HitLayer};
+use crate::ui::text_input::TextField;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -22,6 +25,8 @@ pub enum SettingsAction {
     CoverMode,
     GlyphMode,
     Icons,
+    DiscordToggle,
+    DiscordClientId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,10 +115,17 @@ impl Row {
 }
 
 #[derive(Debug)]
+pub struct SettingsEdit {
+    input: TextField,
+    error: Option<String>,
+}
+
+#[derive(Debug)]
 pub struct SettingsState {
     focus: SettingsAction,
     top: Option<RowId>,
     viewport_height: usize,
+    pub edit: Option<SettingsEdit>,
 }
 
 impl Default for SettingsState {
@@ -122,6 +134,7 @@ impl Default for SettingsState {
             focus: SettingsAction::LibraryFolder,
             top: None,
             viewport_height: 0,
+            edit: None,
         }
     }
 }
@@ -314,6 +327,27 @@ fn rows(app: &App) -> Vec<Row> {
         ),
     ]);
     rows.push(Row::info("graphics", app.graphics.caps().description()));
+
+    rows.push(Row::section("Discord Rich Presence"));
+    rows.push(Row::action(
+        SettingsAction::DiscordToggle,
+        format!(
+            "Discord Rich Presence · {}",
+            if app.config.discord_rpc_enabled {
+                "вкл"
+            } else {
+                "выкл"
+            }
+        ),
+    ));
+    rows.push(Row::action(
+        SettingsAction::DiscordClientId,
+        if valid_client_id(&app.config.discord_rpc_client_id) {
+            "Discord Application ID · задан"
+        } else {
+            "Discord Application ID · указать"
+        },
+    ));
     rows
 }
 
@@ -357,7 +391,39 @@ pub fn activate(app: &mut App, action: SettingsAction) {
         SettingsAction::CoverMode => app.cycle_cover_mode(),
         SettingsAction::GlyphMode => app.cycle_glyph_palette(),
         SettingsAction::Icons => app.toggle_icon_set(),
+        SettingsAction::DiscordToggle => app.toggle_discord(),
+        SettingsAction::DiscordClientId => {
+            let mut input = TextField::default();
+            input.set(&app.config.discord_rpc_client_id);
+            app.settings.focus = action.clone();
+            app.settings.edit = Some(SettingsEdit {
+                input,
+                error: None,
+            });
+        }
     }
+}
+
+pub fn handle_edit(app: &mut App, key: KeyEvent) {
+    let Some(mut edit) = app.settings.edit.take() else {
+        return;
+    };
+    match crate::ui::keymap::command_key(key) {
+        Some(KeyCode::Esc) => {}
+        Some(KeyCode::Enter) => {
+            if let Err(error) = app.set_discord_client_id(edit.input.as_str()) {
+                edit.error = Some(error.to_owned());
+                app.settings.edit = Some(edit);
+            }
+        }
+        _ => {
+            if edit.input.handle_key(key) {
+                edit.error = None;
+            }
+            app.settings.edit = Some(edit);
+        }
+    }
+    app.hitboxes.invalidate();
 }
 
 pub fn draw_settings_overlay(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -384,6 +450,23 @@ pub fn draw_settings_overlay(frame: &mut Frame, app: &mut App, area: Rect) {
         .title(" Настройки ")
         .border_style(Style::default().fg(Color::Rgb(115, 135, 160)));
     let viewport = block.inner(popup);
+    if let Some(edit) = app.settings.edit.as_ref() {
+        let (before, after) = edit.input.visible_parts(viewport.width);
+        let value = format!("{before}▌{after}");
+        let mut lines = vec![
+            "Discord Application ID".to_owned(),
+            value,
+            "ID из Discord Developer Portal · пусто для сброса · Enter сохранить · Esc отменить"
+                .to_owned(),
+        ];
+        if let Some(error) = &edit.error {
+            lines.push(error.clone());
+        }
+        frame.render_widget(Clear, popup);
+        frame.render_widget(block, popup);
+        frame.render_widget(Paragraph::new(lines.join("\n")), viewport);
+        return;
+    }
     app.settings.viewport_height = viewport.height.into();
     let start = app.settings.first_row(&rows);
     let bottom = start + usize::from(viewport.height);
@@ -516,7 +599,7 @@ mod tests {
 
         key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(focused(&app), SettingsAction::Icons);
+        assert_eq!(focused(&app), SettingsAction::DiscordClientId);
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
         let rows_before = rows(&app);
         let stable_top = app.settings.top.clone().unwrap();
@@ -528,7 +611,7 @@ mod tests {
             rows_after[app.settings.first_row(&rows_after)].id,
             stable_top
         );
-        assert_eq!(focused(&app), SettingsAction::Icons);
+        assert_eq!(focused(&app), SettingsAction::DiscordClientId);
     }
 
     #[test]

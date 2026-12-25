@@ -1,5 +1,6 @@
 pub mod art;
 pub mod audio;
+pub mod discord_rpc;
 pub mod fft;
 pub mod library;
 pub mod lyrics;

@@ -93,6 +93,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     if app.show_settings {
+        if app.settings.edit.is_some() {
+            settings::handle_edit(app, key);
+            return;
+        }
         if let Some(code) = command_key(key) {
             let action = match code {
                 KeyCode::Esc | KeyCode::Char('o' | 'O' | 'q' | 'Q') => Some(SettingsAction::Close),

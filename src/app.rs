@@ -13,6 +13,7 @@ use crate::config::{
 use crate::core::art::{ArtLoaded, ArtRequest, CoverRenderer, CoverTexture, spawn_art_worker};
 use crate::core::audio::AudioEngine;
 use crate::core::audio::shared::list_output_devices;
+use crate::core::discord_rpc::DiscordPresence;
 use crate::core::fft::AudioAnalyzer;
 use crate::core::library::{LibraryEvent, index::deduplicate_roots};
 use crate::core::lyrics::{LyricsLoaded, LyricsRequest, LyricsState, spawn_lyrics_worker};
@@ -125,6 +126,7 @@ pub struct App {
 
     pub status_msg: Option<(String, Instant)>,
     pub hitboxes: HitboxRegistry,
+    discord: DiscordPresence,
     pub should_quit: bool,
 
     next_req_id: RequestId,
@@ -160,6 +162,7 @@ impl App {
         app.local.cache_path = Some(library_cache_path());
         app.start_library_scan();
         app.restore_ytm_account();
+        app.refresh_discord();
         if persist_roots {
             app.persist_library_roots();
         }
@@ -238,6 +241,7 @@ impl App {
             stream_now_playing: None,
             status_msg: None,
             hitboxes: HitboxRegistry::default(),
+            discord: DiscordPresence::default(),
             should_quit: false,
             next_req_id: 1,
             #[cfg(test)]
@@ -506,6 +510,7 @@ impl App {
         self.refresh_prefetch_near_eof();
         self.prefetch_mix();
         self.analyzer.update(dt_secs, is_playing);
+        self.discord.update(&self.snapshot, self.current_track());
 
         self.drain_library_events();
     }
@@ -881,6 +886,7 @@ impl App {
 
     pub fn close_settings(&mut self) {
         self.show_settings = false;
+        self.settings.edit = None;
         self.hitboxes.invalidate();
     }
 
@@ -1017,7 +1023,32 @@ impl App {
         self.persist_config();
     }
 
+    fn refresh_discord(&mut self) {
+        self.discord.configure(
+            self.config.discord_rpc_enabled,
+            &self.config.discord_rpc_client_id,
+        );
+    }
+
+    pub fn toggle_discord(&mut self) {
+        self.config.discord_rpc_enabled = !self.config.discord_rpc_enabled;
+        self.refresh_discord();
+        self.persist_config();
+    }
+
+    pub fn set_discord_client_id(&mut self, input: &str) -> Result<(), &'static str> {
+        let id = input.trim();
+        if !id.is_empty() && !crate::core::discord_rpc::valid_client_id(id) {
+            return Err("Application ID должен состоять из цифр");
+        }
+        self.config.discord_rpc_client_id = id.to_owned();
+        self.refresh_discord();
+        self.persist_config();
+        Ok(())
+    }
+
     pub fn shutdown(&mut self) -> Option<&str> {
+        self.discord.shutdown();
         self.scan_cancel.store(true, Ordering::Relaxed);
         self.persist_config();
         self.audio.shutdown();
