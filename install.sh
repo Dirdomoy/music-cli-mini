@@ -1,11 +1,11 @@
 #!/usr/bin/env sh
 # music-cli installer for Linux
-# Usage: curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/Dirdomoy/music-cli-mini/minimal-0.3.1/install.sh | sh
 
 set -eu
 
-OWNER="noobsera13-hash"
-REPO="music-cli"
+OWNER="Dirdomoy"
+REPO="music-cli-mini"
 BIN_DIR="${HOME}/.local/bin"
 BIN_PATH="${BIN_DIR}/music"
 

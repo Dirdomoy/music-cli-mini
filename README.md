@@ -1,71 +1,59 @@
-# music-cli
+# music-cli-mini
 
-Быстрый портативный Hi-Res аудиоплеер для терминала (Windows и Linux) на Rust (`ratatui` + `symphonia` + `cpal` / `wasapi` + `rustfft`).
+Минималистичный форк консольного Hi-Res аудиоплеера [noobsera13-hash/music-cli](https://github.com/noobsera13-hash/music-cli) на базе версии **`v0.3.1`** (`ratatui` + `symphonia` + `cpal` / `wasapi` + `rustfft`).
+
+Содержит только базовый минимум без лишних интеграций и Android-клиента:
+- Локальная медиатека (FLAC, WAV, ALAC, MP3, OGG, Opus, AAC/M4A, WASAPI Shared/Exclusive)
+- YouTube Music и интернет-радио
+- **Discord Rich Presence** (портировано из `v0.5.0`) с автоматическим поиском обложек альбомов
 
 ![music-cli demo](assets/demo.gif)
 
-## Установка одной командой
+## Установка на Windows
 
-### Linux (x86_64)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
-```
-
-### Arch Linux (x86_64, pacman) (починил многое https://github.com/Namilsk)
-
-Скачай пакет `music-cli-0.3.0-1-x86_64.pkg.tar.zst` и установи его через `pacman`. [Пакет из релиза v0.3.0](https://github.com/noobsera13-hash/music-cli/releases/download/v0.3.0/music-cli-0.3.0-1-x86_64.pkg.tar.zst)
-
-```sh
-sudo pacman -U ./music-cli-0.3.0-1-x86_64.pkg.tar.zst
-```
-
-### Windows (PowerShell)
+### PowerShell (одной командой)
 
 ```powershell
-irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Dirdomoy/music-cli-mini/minimal-0.3.1/install.ps1 | iex
 ```
 
-### Windows (CMD / Командная строка)
+### CMD (Командная строка)
 
 ```cmd
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Dirdomoy/music-cli-mini/minimal-0.3.1/install.ps1 | iex"
 ```
 
-После установки открывай любой терминал и пиши:
+Либо скачай готовый `music.exe` из раздела [Releases](https://github.com/Dirdomoy/music-cli-mini/releases/latest) и положи его в `%LOCALAPPDATA%\music-cli\music.exe` (добавив эту папку в `PATH`).
+
+После установки запускай из любого терминала:
 
 ```sh
 music
 ```
 
-- Если открыть терминал прямо внутри папки с музыкой и написать `music`, плеер сразу откроет треки из этой папки.
-- Можно передать папку явно: `music ~/Music` (Linux) или `music "D:\Music"` (Windows).
-- `F1` «все треки» показывает музыку из всех папок библиотеки без дублей. Из копий выбирается та, что ближе к корню библиотеки.
-- `F4` «плейлисты» открывает папки со всеми их треками. Раскладывай музыку по папкам в файловом менеджере.
-- `F5` или «Играть папку» запускает открытую папку вместе с подпапками. `Backspace`, `..` и клик по пути ведут назад. Файлы `.m3u` и `.m3u8` открываются в режиме чтения.
+### Сборка из исходников (Windows и Linux)
 
-### Сборка из исходников на Linux
-
-Нужны `rust` (`cargo`), `pkg-config` и заголовочные файлы ALSA:
-- Debian / Ubuntu: `sudo apt install libasound2-dev pkg-config`
-- Fedora: `sudo dnf install alsa-lib-devel pkgconf-pkg-config`
-- Arch: `sudo pacman -S alsa-lib pkgconf`
+На Linux понадобятся `rust` (`cargo`), `pkg-config` и заголовочные файлы ALSA (`libasound2-dev` / `alsa-lib-devel` / `alsa-lib`).
 
 ```sh
 cargo build --release --locked
-cp target/release/term-player ~/.local/bin/music
 ```
 
-## Возможности
+## Discord Rich Presence и обложки
 
-- **Hi-Res локальный звук из коробки (один бинарник):** FLAC, WAV, ALAC, MP3, OGG, Opus, AAC/M4A, sinc-ресемплинг (`rubato`), на Linux вывод через ALSA / PipeWire / PulseAudio (F32/F64/I32/I16/U16), на Windows — WASAPI Shared + событийный **WASAPI Exclusive** с выбором ЦАП (`O`).
-- **Обложки и визуализация:** `ASCII` (цветные символы), `Pixel` (`▀`) и `HD` (графика Kitty, Sixel или iTerm2 с переходом на Pixel, если терминал её не поддерживает). Режимы `диск` / `3d ось` / `статика` (`V`), анимация сборки частицами, FFT-визуализатор (Вокруг обложки → Столбики → Выкл, клавиша `E`). В режимах «статика» и «3d ось» спектр обрамляет обложку сплошными полосами с градиентом.
-- **Вид плеера (`Tab` / `F`):** Split → Обложка + караоке → Обложка | текст → Чистая обложка → Split. Караоке поддерживает подсветку активного слова (`.lrc`, встроенные теги, автопоиск `lrclib.net` + кэш).
-- **Стриминг:**
-  - **YouTube Music (`2`):** полноэкранный каталог с обложками, поиск треков и альбомов, кнопка **«Моя волна»** с автопродолжением, быстрый запуск, стрим с перемоткой (HTTP Range + LRU), скачивание трека (`D`), автоустановка `yt-dlp` одной кнопкой (`I`), вход в аккаунт через Настройки (`O` — импорт cookies из браузера / `cookies.txt` или OAuth по коду) и управление коллекциями (`F5`).
-  - **Интернет-радио (`3`):** 21 кураторская станция (включая Radio Paradise FLAC, SomaFM, Nightride FM, Radio Record) + поиск по `radio-browser.info`, ICY-метаданные, избранное (`B`).
+1. Создай приложение в [Discord Developer Portal](https://discord.com/developers/applications) и скопируй **Application ID**.
+2. В плеере открой настройки (`O`), в разделе **Discord Rich Presence** укажи `Discord Application ID` и включи `Discord Rich Presence · вкл`.
+3. Обложки подтягиваются автоматически:
+   - Для **YouTube Music** — напрямую из метаданных трека.
+   - Для **локальных файлов и радио** — фоновый поиск через **iTunes Search API**, **Deezer API** и **YouTube Music** (с кэшем в памяти).
+   - Для треков без обложки отправляется ключ `music_cli`: при желании загрузи свою иконку с именем `music_cli` в **Discord Developer Portal → Rich Presence → Art Assets**.
 
-## Основные клавиши
+## Возможности и основные клавиши
+
+- **Hi-Res локальный звук:** FLAC, WAV, ALAC, MP3, OGG, Opus, AAC/M4A, sinc-ресемплинг (`rubato`), WASAPI Shared + событийный **WASAPI Exclusive** с выбором ЦАП (`O`).
+- **Обложки и визуализация:** `ASCII`, `Pixel` (`▀`) и `HD` (Kitty / Sixel / iTerm2), режимы `диск` / `3d ось` / `статика` (`V`), FFT-визуализатор (`E`).
+- **Вид плеера (`Tab` / `F`):** Split → Обложка + караоке → Обложка | текст → Чистая обложка (`.lrc`, встроенные теги, автопоиск `lrclib.net`).
+- **Стриминг:** YouTube Music (`2`) и интернет-радио (`3`).
 
 | Клавиша | Действие |
 |---|---|
@@ -74,8 +62,7 @@ cp target/release/term-player ~/.local/bin/music
 | `N` / `P` | Следующий / Предыдущий трек |
 | `Tab` / `F` | Сменить вид плеера · `Esc` возвращает в Split |
 | `V` / `G` / `E` | Режим обложки / ASCII → Pixel → HD / визуализатор |
-| `H` / `Р` | Показать или скрыть руки в Zen с обложкой по центру |
 | `1` / `2` / `3` | Локальные / YouTube Music / Радио |
 | `/` | Поиск · `S` / `Shift+S` — сортировка · `Z` / `R` — `⇄` / `↻` |
-| `O` | Настройки (смена папки `C`, выбор ЦАП, WASAPI Shared/Exclusive `M`) |
+| `O` | Настройки (папка `C`, ЦАП, WASAPI `M`, Discord Rich Presence) |
 | `?` / `Q` | Справка / Выход |

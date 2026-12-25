@@ -1,9 +1,12 @@
 ﻿use crate::core::types::{PlaybackSnapshot, TrackMeta, TrackSource, TransportState};
+use crate::core::ytm::innertube::MusicApi;
+use crate::core::ytm::model::{BrowseTarget, YtmItem, YtmPage};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -93,15 +96,30 @@ fn is_valid_image_url(raw: &str) -> bool {
     url.scheme() == "https" && url.has_host() && url.username().is_empty() && url.password().is_none()
 }
 
+fn normalize_cover_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let mut url = Url::parse(trimmed).ok()?;
+    if url.host_str() == Some("i.ytimg.com") && url.query().is_some() {
+        url.set_query(None);
+        url.set_fragment(None);
+    } else if url.host_str() == Some("lh3.googleusercontent.com") {
+        let s = url.as_str();
+        if let Some(pos) = s.rfind("=w")
+            && let Ok(upgraded) = Url::parse(&format!("{}=w544-h544-l90-rj", &s[..pos]))
+        {
+            url = upgraded;
+        }
+    }
+    let normalized = url.to_string();
+    is_valid_image_url(&normalized).then_some(normalized)
+}
+
 fn direct_cover_url(track: &TrackMeta) -> Option<String> {
     match &track.source {
         TrackSource::HttpVod {
             cover_url: Some(url),
             ..
-        } => {
-            let trimmed = url.trim();
-            is_valid_image_url(trimmed).then(|| trimmed.to_owned())
-        }
+        } => normalize_cover_url(url),
         _ => None,
     }
 }
@@ -322,6 +340,13 @@ impl CoverLookup {
                     .user_agent("music-cli/0.3.1")
                     .build()
                     .new_agent();
+                let ytm_agent = ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(5)))
+                    .timeout_global(Some(Duration::from_secs(6)))
+                    .max_redirects(0)
+                    .user_agent("Mozilla/5.0")
+                    .build()
+                    .new_agent();
                 while req_rx.recv().is_ok() {
                     loop {
                         let req = {
@@ -332,7 +357,7 @@ impl CoverLookup {
                             guard.in_flight = Some(req.key.clone());
                             req
                         };
-                        let found = lookup_cover_url(&agent, &req);
+                        let found = lookup_cover_url(&agent, &ytm_agent, &req);
                         let mut guard = worker_shared.lock().unwrap();
                         if guard.cache.len() >= MAX_COVER_CACHE {
                             guard.cache.clear();
@@ -372,7 +397,10 @@ fn cover_request_for(activity: &Activity) -> Option<CoverRequest> {
     }
     let artist = activity.artist.trim();
     let title = activity.title.trim();
-    if artist.is_empty() || title.is_empty() || artist.starts_with("RADIO · ") {
+    if title.is_empty() || artist.starts_with("RADIO · ") {
+        return None;
+    }
+    if artist.is_empty() && significant_tokens(&clean_title(title)).len() < 2 {
         return None;
     }
     let album_raw = activity.album.trim();
@@ -393,36 +421,104 @@ fn cover_request_for(activity: &Activity) -> Option<CoverRequest> {
     })
 }
 
-fn lookup_cover_url(agent: &ureq::Agent, req: &CoverRequest) -> Option<String> {
-    let song_query = format!("{} {}", req.artist, req.title);
-    if let Some(url) = fetch_itunes_cover(agent, &song_query, "song", &req.artist, &req.title)
-        .or_else(|| {
+fn update_best(best: &mut Option<(u32, String)>, cand: Option<(u32, String)>) {
+    if let Some((score, url)) = cand
+        && best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+    {
+        *best = Some((score, url));
+    }
+}
+
+fn lookup_cover_url(
+    agent: &ureq::Agent,
+    ytm_agent: &ureq::Agent,
+    req: &CoverRequest,
+) -> Option<String> {
+    let cleaned = clean_title(&req.title);
+    let mut best: Option<(u32, String)> = None;
+
+    if !req.artist.is_empty() {
+        let song_q = format!("{} {}", req.artist, cleaned);
+        update_best(
+            &mut best,
+            fetch_itunes_cover(agent, &song_q, "song", &req.artist, &cleaned, &req.album),
+        );
+        if best.as_ref().is_some_and(|(s, _)| *s >= 400) {
+            return best.map(|(_, u)| u);
+        }
+        update_best(
+            &mut best,
             fetch_deezer_cover(
                 agent,
                 "https://api.deezer.com/search",
-                &song_query,
+                &song_q,
                 &req.artist,
-                &req.title,
-            )
-        })
-    {
-        return Some(url);
+                &cleaned,
+                &req.album,
+            ),
+        );
+        if best.as_ref().is_some_and(|(s, _)| *s >= 400) {
+            return best.map(|(_, u)| u);
+        }
+        update_best(
+            &mut best,
+            fetch_ytm_cover(ytm_agent, &song_q, &req.artist, &cleaned, &req.album),
+        );
+        if let Some((_, url)) = best {
+            return Some(url);
+        }
     }
-    if !req.album.is_empty() {
-        let album_query = format!("{} {}", req.artist, req.album);
-        return fetch_itunes_cover(agent, &album_query, "album", &req.artist, &req.album).or_else(
-            || {
-                fetch_deezer_cover(
-                    agent,
-                    "https://api.deezer.com/search/album",
-                    &album_query,
-                    &req.artist,
-                    &req.album,
-                )
-            },
+
+    // Dirty-tag / uploader-artist / title-only fallback
+    if significant_tokens(&cleaned).len() >= 2 {
+        update_best(
+            &mut best,
+            fetch_itunes_cover(agent, &cleaned, "song", "", &cleaned, &req.album),
+        );
+        if best.as_ref().is_some_and(|(s, _)| *s >= 250) {
+            return best.map(|(_, u)| u);
+        }
+        update_best(
+            &mut best,
+            fetch_deezer_cover(
+                agent,
+                "https://api.deezer.com/search",
+                &cleaned,
+                "",
+                &cleaned,
+                &req.album,
+            ),
+        );
+        if best.as_ref().is_some_and(|(s, _)| *s >= 250) {
+            return best.map(|(_, u)| u);
+        }
+        update_best(
+            &mut best,
+            fetch_ytm_cover(ytm_agent, &cleaned, "", &cleaned, &req.album),
+        );
+        if let Some((_, url)) = best {
+            return Some(url);
+        }
+    }
+
+    if !req.artist.is_empty() && !req.album.is_empty() {
+        let album_q = format!("{} {}", req.artist, req.album);
+        update_best(
+            &mut best,
+            fetch_itunes_album_cover(agent, &album_q, &req.artist, &req.album),
+        );
+        if best.as_ref().is_some_and(|(s, _)| *s >= 350) {
+            return best.map(|(_, u)| u);
+        }
+        update_best(
+            &mut best,
+            fetch_deezer_album_cover(agent, &album_q, &req.artist, &req.album),
         );
     }
-    None
+
+    best.map(|(_, u)| u)
 }
 
 fn fetch_itunes_cover(
@@ -430,36 +526,53 @@ fn fetch_itunes_cover(
     query: &str,
     entity: &str,
     artist: &str,
-    target: &str,
-) -> Option<String> {
+    title: &str,
+    album: &str,
+) -> Option<(u32, String)> {
     let mut url = Url::parse("https://itunes.apple.com/search").ok()?;
     url.query_pairs_mut()
         .append_pair("media", "music")
         .append_pair("entity", entity)
-        .append_pair("limit", "5")
+        .append_pair("limit", "10")
         .append_pair("term", query);
     let mut resp = agent.get(url.as_str()).call().ok()?;
     let json: Value = resp.body_mut().read_json().ok()?;
-    parse_itunes_cover_url(&json, artist, target)
+    parse_itunes_cover_url(&json, artist, title, album)
 }
 
-fn parse_itunes_cover_url(json: &Value, artist: &str, target: &str) -> Option<String> {
+fn fetch_itunes_album_cover(
+    agent: &ureq::Agent,
+    query: &str,
+    artist: &str,
+    album: &str,
+) -> Option<(u32, String)> {
+    let mut url = Url::parse("https://itunes.apple.com/search").ok()?;
+    url.query_pairs_mut()
+        .append_pair("media", "music")
+        .append_pair("entity", "album")
+        .append_pair("limit", "10")
+        .append_pair("term", query);
+    let mut resp = agent.get(url.as_str()).call().ok()?;
+    let json: Value = resp.body_mut().read_json().ok()?;
+    parse_itunes_album_cover_url(&json, artist, album)
+}
+
+fn parse_itunes_cover_url(
+    json: &Value,
+    artist: &str,
+    title: &str,
+    album: &str,
+) -> Option<(u32, String)> {
     let results = json.get("results")?.as_array()?;
-    let artist_tokens = normalized_tokens(artist);
-    let target_tokens = normalized_tokens(target);
-    let mut first_valid = None;
+    let mut best: Option<(u32, String)> = None;
 
     for item in results {
         let Some(raw_art) = item.get("artworkUrl100").and_then(Value::as_str) else {
             continue;
         };
-        let upgraded = raw_art.replace("100x100bb", "600x600bb");
-        if !is_valid_image_url(&upgraded) {
+        let Some(url) = normalize_cover_url(&raw_art.replace("100x100bb", "600x600bb")) else {
             continue;
-        }
-        if first_valid.is_none() {
-            first_valid = Some(upgraded.clone());
-        }
+        };
         let item_artist = item
             .get("artistName")
             .and_then(Value::as_str)
@@ -469,16 +582,43 @@ fn parse_itunes_cover_url(json: &Value, artist: &str, target: &str) -> Option<St
             .or_else(|| item.get("collectionName"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if tokens_overlap(&artist_tokens, item_artist) || tokens_overlap(&target_tokens, item_title)
-        {
-            return Some(upgraded);
+        let item_album = item
+            .get("collectionName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let score = score_song_match(artist, title, album, item_artist, item_title, item_album);
+        if score >= 180 {
+            update_best(&mut best, Some((score, url)));
         }
     }
-    if artist_tokens.is_empty() && target_tokens.is_empty() {
-        first_valid
-    } else {
-        None
+    best
+}
+
+fn parse_itunes_album_cover_url(json: &Value, artist: &str, album: &str) -> Option<(u32, String)> {
+    let results = json.get("results")?.as_array()?;
+    let mut best: Option<(u32, String)> = None;
+
+    for item in results {
+        let Some(raw_art) = item.get("artworkUrl100").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(url) = normalize_cover_url(&raw_art.replace("100x100bb", "600x600bb")) else {
+            continue;
+        };
+        let item_artist = item
+            .get("artistName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let item_album = item
+            .get("collectionName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let score = score_album_match(artist, album, item_artist, item_album);
+        if score >= 220 {
+            update_best(&mut best, Some((score, url)));
+        }
     }
+    best
 }
 
 fn fetch_deezer_cover(
@@ -486,30 +626,48 @@ fn fetch_deezer_cover(
     endpoint: &str,
     query: &str,
     artist: &str,
-    target: &str,
-) -> Option<String> {
+    title: &str,
+    album: &str,
+) -> Option<(u32, String)> {
     let mut url = Url::parse(endpoint).ok()?;
     url.query_pairs_mut()
-        .append_pair("limit", "5")
+        .append_pair("limit", "10")
         .append_pair("q", query);
     let mut resp = agent.get(url.as_str()).call().ok()?;
     let json: Value = resp.body_mut().read_json().ok()?;
-    parse_deezer_cover_url(&json, artist, target)
+    parse_deezer_cover_url(&json, artist, title, album)
 }
 
-fn parse_deezer_cover_url(json: &Value, artist: &str, target: &str) -> Option<String> {
+fn fetch_deezer_album_cover(
+    agent: &ureq::Agent,
+    query: &str,
+    artist: &str,
+    album: &str,
+) -> Option<(u32, String)> {
+    let mut url = Url::parse("https://api.deezer.com/search/album").ok()?;
+    url.query_pairs_mut()
+        .append_pair("limit", "10")
+        .append_pair("q", query);
+    let mut resp = agent.get(url.as_str()).call().ok()?;
+    let json: Value = resp.body_mut().read_json().ok()?;
+    parse_deezer_album_cover_url(&json, artist, album)
+}
+
+fn parse_deezer_cover_url(
+    json: &Value,
+    artist: &str,
+    title: &str,
+    album: &str,
+) -> Option<(u32, String)> {
     let results = json.get("data")?.as_array()?;
-    let artist_tokens = normalized_tokens(artist);
-    let target_tokens = normalized_tokens(target);
-    let mut first_valid = None;
+    let mut best: Option<(u32, String)> = None;
 
     for item in results {
         let art = item
             .get("album")
-            .and_then(|album| {
-                album
-                    .get("cover_big")
-                    .or_else(|| album.get("cover_medium"))
+            .and_then(|alb| {
+                alb.get("cover_big")
+                    .or_else(|| alb.get("cover_medium"))
                     .and_then(Value::as_str)
             })
             .or_else(|| {
@@ -517,49 +675,218 @@ fn parse_deezer_cover_url(json: &Value, artist: &str, target: &str) -> Option<St
                     .or_else(|| item.get("cover_medium"))
                     .and_then(Value::as_str)
             });
-        let Some(raw_art) = art else {
+        let Some(url) = art.and_then(normalize_cover_url) else {
             continue;
         };
-        let trimmed = raw_art.trim();
-        if !is_valid_image_url(trimmed) {
-            continue;
-        }
-        if first_valid.is_none() {
-            first_valid = Some(trimmed.to_owned());
-        }
         let item_artist = item
             .get("artist")
             .and_then(|a| a.get("name"))
             .and_then(Value::as_str)
             .unwrap_or_default();
         let item_title = item.get("title").and_then(Value::as_str).unwrap_or_default();
-        if tokens_overlap(&artist_tokens, item_artist) || tokens_overlap(&target_tokens, item_title)
-        {
-            return Some(trimmed.to_owned());
+        let item_album = item
+            .get("album")
+            .and_then(|alb| alb.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let score = score_song_match(artist, title, album, item_artist, item_title, item_album);
+        if score >= 180 {
+            update_best(&mut best, Some((score, url)));
         }
     }
-    if artist_tokens.is_empty() && target_tokens.is_empty() {
-        first_valid
-    } else {
-        None
-    }
+    best
 }
 
-fn normalized_tokens(text: &str) -> Vec<String> {
-    text.split(|ch: char| !ch.is_alphanumeric())
+fn parse_deezer_album_cover_url(json: &Value, artist: &str, album: &str) -> Option<(u32, String)> {
+    let results = json.get("data")?.as_array()?;
+    let mut best: Option<(u32, String)> = None;
+
+    for item in results {
+        let art = item
+            .get("cover_big")
+            .or_else(|| item.get("cover_medium"))
+            .and_then(Value::as_str);
+        let Some(url) = art.and_then(normalize_cover_url) else {
+            continue;
+        };
+        let item_artist = item
+            .get("artist")
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let item_album = item.get("title").and_then(Value::as_str).unwrap_or_default();
+        let score = score_album_match(artist, album, item_artist, item_album);
+        if score >= 220 {
+            update_best(&mut best, Some((score, url)));
+        }
+    }
+    best
+}
+
+fn fetch_ytm_cover(
+    ytm_agent: &ureq::Agent,
+    query: &str,
+    artist: &str,
+    title: &str,
+    album: &str,
+) -> Option<(u32, String)> {
+    let cancelled = AtomicBool::new(false);
+    let api = MusicApi::new(ytm_agent, None, &cancelled);
+    let page = api.page(&BrowseTarget::Search(query.to_owned()), None).ok()?;
+    best_ytm_cover(&page, artist, title, album)
+}
+
+fn best_ytm_cover(
+    page: &YtmPage,
+    artist: &str,
+    title: &str,
+    album: &str,
+) -> Option<(u32, String)> {
+    let mut best: Option<(u32, String)> = None;
+    for shelf in &page.shelves {
+        for item in &shelf.items {
+            let Some(url) = item.thumbnail_url().and_then(normalize_cover_url) else {
+                continue;
+            };
+            let mut score =
+                score_song_match(artist, title, album, item.subtitle(), item.title(), "");
+            if score >= 180 {
+                if matches!(item, YtmItem::Track { .. }) {
+                    score += 5;
+                }
+                update_best(&mut best, Some((score, url)));
+            }
+        }
+    }
+    best
+}
+
+fn clean_title(raw: &str) -> String {
+    static TRACK_NUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^\s*(?:\d{1,3}\s*[-._)]\s*|0\d\s+)"#).unwrap());
+    static BRACKETS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\s*[\(\[][^\)\]]*[\)\]]"#).unwrap());
+    static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\s{2,}"#).unwrap());
+
+    let trimmed = raw.trim();
+    let without_num = TRACK_NUM.replace(trimmed, "");
+    let base = if without_num.trim().is_empty() {
+        trimmed
+    } else {
+        without_num.trim()
+    };
+    let without_brackets = BRACKETS.replace_all(base, "");
+    let chosen = if without_brackets.trim().is_empty() {
+        base
+    } else {
+        without_brackets.trim()
+    };
+    SPACES.replace_all(chosen, " ").trim().to_owned()
+}
+
+fn significant_tokens(text: &str) -> Vec<String> {
+    const NOISE: &[&str] = &[
+        "the", "and", "feat", "ft", "featuring", "original", "mix", "version", "edit",
+        "remaster", "remastered", "official", "video", "audio", "hd", "hq", "lyrics", "lyric",
+        "radio", "extended", "club", "mp3", "flac",
+    ];
+    let tokens: Vec<String> = text
+        .split(|ch: char| !ch.is_alphanumeric())
         .map(str::to_lowercase)
         .filter(|token| token.chars().count() >= 2)
-        .collect()
+        .collect();
+    let filtered: Vec<String> = tokens
+        .iter()
+        .filter(|token| !NOISE.contains(&token.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        tokens
+    } else {
+        filtered
+    }
 }
 
-fn tokens_overlap(expected: &[String], candidate: &str) -> bool {
+fn token_coverage(expected: &[String], candidate: &[String]) -> u32 {
     if expected.is_empty() {
-        return false;
+        return 0;
     }
-    let cand_tokens = normalized_tokens(candidate);
-    expected
+    let matched = expected
         .iter()
-        .any(|token| cand_tokens.iter().any(|c| c == token))
+        .filter(|token| candidate.iter().any(|c| c == *token))
+        .count();
+    ((matched * 100) / expected.len()) as u32
+}
+
+fn score_song_match(
+    expected_artist: &str,
+    expected_title: &str,
+    expected_album: &str,
+    cand_artist: &str,
+    cand_title: &str,
+    cand_album: &str,
+) -> u32 {
+    let exp_a = significant_tokens(expected_artist);
+    let exp_t = significant_tokens(&clean_title(expected_title));
+    if exp_t.is_empty() {
+        return 0;
+    }
+    let exp_alb = significant_tokens(expected_album);
+
+    let cand_a = significant_tokens(cand_artist);
+    let cand_t = significant_tokens(&clean_title(cand_title));
+    let cand_alb = significant_tokens(cand_album);
+
+    let artist_cov = token_coverage(&exp_a, &cand_a);
+    let title_cov = token_coverage(&exp_t, &cand_t);
+    let album_bonus = if !exp_alb.is_empty() && token_coverage(&exp_alb, &cand_alb) >= 50 {
+        30
+    } else {
+        0
+    };
+
+    if !exp_a.is_empty()
+        && ((artist_cov >= 50 && title_cov >= 50) || (artist_cov >= 34 && title_cov >= 67))
+    {
+        return artist_cov * 2 + title_cov * 3 + album_bonus;
+    }
+
+    // Fallback for dirty/YouTube-ripped titles containing both artist and song name
+    if !cand_a.is_empty() && !cand_t.is_empty() {
+        let mut cand_all = cand_a.clone();
+        cand_all.extend(cand_t.iter().cloned());
+        let combined_cov = token_coverage(&exp_t, &cand_all);
+        if token_coverage(&cand_a, &exp_t) >= 50
+            && token_coverage(&cand_t, &exp_t) >= 50
+            && combined_cov >= 60
+        {
+            return combined_cov * 3 + album_bonus;
+        }
+    }
+
+    0
+}
+
+fn score_album_match(
+    expected_artist: &str,
+    expected_album: &str,
+    cand_artist: &str,
+    cand_album: &str,
+) -> u32 {
+    let exp_a = significant_tokens(expected_artist);
+    let exp_alb = significant_tokens(expected_album);
+    if exp_a.is_empty() || exp_alb.is_empty() {
+        return 0;
+    }
+    let cand_a = significant_tokens(cand_artist);
+    let cand_alb = significant_tokens(cand_album);
+    let artist_cov = token_coverage(&exp_a, &cand_a);
+    let album_cov = token_coverage(&exp_alb, &cand_alb);
+    if artist_cov >= 50 && album_cov >= 60 {
+        artist_cov * 2 + album_cov * 2
+    } else {
+        0
+    }
 }
 
 struct Session {
@@ -928,7 +1255,9 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_itunes_cover_url(&itunes, "Ro70, Roman Flügel", "10 To 10").as_deref(),
+            parse_itunes_cover_url(&itunes, "Ro70, Roman Flügel", "10 To 10", "")
+                .map(|(_, u)| u)
+                .as_deref(),
             Some("https://is1-ssl.mzstatic.com/image/thumb/right/600x600bb.jpg")
         );
 
@@ -940,7 +1269,9 @@ mod tests {
             }]
         });
         assert_eq!(
-            parse_deezer_cover_url(&deezer_song, "Ro70, Roman Flügel", "10 To 10").as_deref(),
+            parse_deezer_cover_url(&deezer_song, "Ro70, Roman Flügel", "10 To 10", "")
+                .map(|(_, u)| u)
+                .as_deref(),
             Some("https://cdn-images.dzcdn.net/images/cover/abc/500x500.jpg")
         );
 
@@ -952,9 +1283,112 @@ mod tests {
             }]
         });
         assert_eq!(
-            parse_deezer_cover_url(&deezer_album, "Artist", "Some Album").as_deref(),
+            parse_deezer_album_cover_url(&deezer_album, "Artist", "Some Album")
+                .map(|(_, u)| u)
+                .as_deref(),
             Some("https://cdn-images.dzcdn.net/images/cover/alb/500x500.jpg")
         );
+    }
+
+    #[test]
+    fn clean_title_and_scoring_reject_false_positives_and_handle_dirty_tags() {
+        assert_eq!(
+            clean_title("09 Wait It Out-Allie Moss (Wish I Were Here)"),
+            "Wait It Out-Allie Moss"
+        );
+        assert_eq!(clean_title("15 Miles - Original Mix"), "15 Miles - Original Mix");
+
+        assert_eq!(
+            score_song_match("Sandspider", "15 Miles", "Killingtime", "Sandspider", "Other Song", ""),
+            0
+        );
+        assert_eq!(
+            score_song_match("Artist A", "The Night", "", "Artist B", "The Day", ""),
+            0
+        );
+        let exact_album = score_song_match(
+            "Sandspider",
+            "15 Miles",
+            "Killingtime",
+            "Sandspider",
+            "15 Miles (Original Mix)",
+            "Killingtime",
+        );
+        let wrong_album = score_song_match(
+            "Sandspider",
+            "15 Miles",
+            "Killingtime",
+            "Sandspider",
+            "15 Miles",
+            "Different Compilation",
+        );
+        assert!(exact_album > wrong_album);
+
+        assert!(
+            score_song_match(
+                "MrCafferata5",
+                "09 Wait It Out-Allie Moss (Wish I Were Here)",
+                "",
+                "Allie Moss",
+                "Wait It Out",
+                ""
+            ) >= 180
+        );
+        assert!(
+            score_song_match(
+                "Ro70, Roman Flügel",
+                "10 To 10",
+                "",
+                "Roman Flügel",
+                "10 To 10",
+                ""
+            ) >= 260
+        );
+    }
+
+    #[test]
+    fn normalize_cover_url_upgrades_ytm_and_strips_ytimg_query() {
+        assert_eq!(
+            normalize_cover_url("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj").as_deref(),
+            Some("https://lh3.googleusercontent.com/abc=w544-h544-l90-rj")
+        );
+        assert_eq!(
+            normalize_cover_url("https://i.ytimg.com/vi/xyz/hqdefault.jpg?sqp=-oaymwEx").as_deref(),
+            Some("https://i.ytimg.com/vi/xyz/hqdefault.jpg")
+        );
+    }
+
+    #[test]
+    fn best_ytm_cover_selects_highest_scoring_track() {
+        use crate::core::ytm::model::{YtmShelf, track};
+        let page = YtmPage {
+            shelves: vec![YtmShelf {
+                title: "Songs".into(),
+                items: vec![
+                    track(
+                        "11111111111",
+                        "Unrelated Song".into(),
+                        "Allie Moss".into(),
+                        None,
+                        Some("https://lh3.googleusercontent.com/wrong=w60-h60-l90-rj".into()),
+                        None,
+                    ),
+                    track(
+                        "22222222222",
+                        "Wait It Out".into(),
+                        "Allie Moss".into(),
+                        None,
+                        Some("https://lh3.googleusercontent.com/right=w60-h60-l90-rj".into()),
+                        None,
+                    ),
+                ],
+                continuation: None,
+            }],
+            ..YtmPage::default()
+        };
+        let cleaned = clean_title("09 Wait It Out-Allie Moss (Wish I Were Here)");
+        let (_, url) = best_ytm_cover(&page, "MrCafferata5", &cleaned, "").unwrap();
+        assert_eq!(url, "https://lh3.googleusercontent.com/right=w544-h544-l90-rj");
     }
 
     #[cfg(windows)]
