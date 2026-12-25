@@ -1,10 +1,12 @@
-﻿use crate::core::types::{PlaybackSnapshot, TrackMeta, TransportState};
+﻿use crate::core::types::{PlaybackSnapshot, TrackMeta, TrackSource, TransportState};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use url::Url;
 
 const HANDSHAKE: u32 = 0;
 const FRAME: u32 = 1;
@@ -13,21 +15,31 @@ const PING: u32 = 3;
 const PONG: u32 = 4;
 const MAX_PAYLOAD: usize = 64 * 1024;
 const POLL: Duration = Duration::from_millis(100);
+const FALLBACK_IMAGE: &str = "music_cli";
+const MAX_COVER_CACHE: usize = 256;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Activity {
     title: String,
     artist: String,
     album: String,
+    cover_url: Option<String>,
     start_ms: u64,
     duration_ms: Option<u64>,
 }
 
 impl Activity {
-    fn matches(&self, track: &TrackMeta, start_ms: u64, duration_ms: Option<u64>) -> bool {
+    fn matches(
+        &self,
+        track: &TrackMeta,
+        cover_url: Option<&str>,
+        start_ms: u64,
+        duration_ms: Option<u64>,
+    ) -> bool {
         self.title == track.title
             && self.artist == track.artist
             && self.album == track.album
+            && self.cover_url.as_deref() == cover_url
             && self.duration_ms == duration_ms
             && self.start_ms.abs_diff(start_ms) < 1_500
     }
@@ -39,10 +51,27 @@ impl Activity {
             .filter(|label| !label.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
+        let large_image = self
+            .cover_url
+            .as_deref()
+            .filter(|url| is_valid_image_url(url))
+            .unwrap_or(FALLBACK_IMAGE);
+        let mut assets = json!({ "large_image": large_image });
+        let large_text_raw = if !self.album.is_empty() && !self.album.eq_ignore_ascii_case("Radio")
+        {
+            &self.album
+        } else {
+            &self.title
+        };
+        let large_text = safe_label(large_text_raw);
+        if large_text.chars().count() >= 2 {
+            assets["large_text"] = json!(large_text);
+        }
         let mut activity = json!({
             "type": 2,
             "details": if details.is_empty() { "music-cli" } else { &details },
             "timestamps": { "start": self.start_ms / 1000 },
+            "assets": assets,
         });
         if !state.is_empty() {
             activity["state"] = json!(state.chars().take(128).collect::<String>());
@@ -51,6 +80,29 @@ impl Activity {
             activity["timestamps"]["end"] = json!(self.start_ms.saturating_add(duration) / 1000);
         }
         activity
+    }
+}
+
+fn is_valid_image_url(raw: &str) -> bool {
+    if raw.len() > 256 {
+        return false;
+    }
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "https" && url.has_host() && url.username().is_empty() && url.password().is_none()
+}
+
+fn direct_cover_url(track: &TrackMeta) -> Option<String> {
+    match &track.source {
+        TrackSource::HttpVod {
+            cover_url: Some(url),
+            ..
+        } => {
+            let trimmed = url.trim();
+            is_valid_image_url(trimmed).then(|| trimmed.to_owned())
+        }
+        _ => None,
     }
 }
 
@@ -104,10 +156,11 @@ impl DiscordPresence {
                 let (wake, wake_rx) = bounded(1);
                 let (done_tx, done) = bounded(1);
                 let state = self.state.clone();
+                let wake_worker = wake.clone();
                 if std::thread::Builder::new()
                     .name("discord-rpc".into())
                     .spawn(move || {
-                        run_worker(&state, &wake_rx);
+                        run_worker(&state, &wake_rx, wake_worker);
                         let _ = done_tx.send(());
                     })
                     .is_ok()
@@ -136,17 +189,17 @@ impl DiscordPresence {
                 .unwrap_or_default();
             let start_ms = (now.as_millis() as u64).saturating_sub(snapshot.position_ms);
             let duration_ms = snapshot.duration_ms.or(track.duration_ms);
-            if state
-                .activity
-                .as_ref()
-                .is_some_and(|activity| activity.matches(track, start_ms, duration_ms))
-            {
+            let cover_url = direct_cover_url(track);
+            if state.activity.as_ref().is_some_and(|activity| {
+                activity.matches(track, cover_url.as_deref(), start_ms, duration_ms)
+            }) {
                 return;
             }
             state.activity = Some(Activity {
                 title: track.title.clone(),
                 artist: track.artist.clone(),
                 album: track.album.clone(),
+                cover_url,
                 start_ms,
                 duration_ms,
             });
@@ -171,14 +224,20 @@ impl DiscordPresence {
     }
 }
 
-fn run_worker(state: &Mutex<State>, wake: &Receiver<()>) {
+fn run_worker(state: &Mutex<State>, wake: &Receiver<()>, wake_tx: Sender<()>) {
+    let covers = CoverLookup::spawn(wake_tx);
     let mut client_id = None;
     let mut connection = None;
     let mut backoff = Duration::from_secs(1);
     let mut retry_at = Instant::now();
 
     loop {
-        let desired = state.lock().unwrap().clone();
+        let mut desired = state.lock().unwrap().clone();
+        if let Some(activity) = desired.activity.as_mut()
+            && activity.cover_url.is_none()
+        {
+            activity.cover_url = covers.resolve(activity);
+        }
         if desired.client_id != client_id {
             clear_connection(connection.take());
             client_id = desired.client_id;
@@ -226,6 +285,281 @@ fn clear_connection(connection: Option<Session>) {
     {
         let _ = session.publish(None);
     }
+}
+
+type CoverKey = (String, String, String);
+
+#[derive(Clone)]
+struct CoverRequest {
+    key: CoverKey,
+    artist: String,
+    album: String,
+    title: String,
+}
+
+#[derive(Default)]
+struct CoverShared {
+    cache: HashMap<CoverKey, Option<String>>,
+    pending: Option<CoverRequest>,
+    in_flight: Option<CoverKey>,
+}
+
+struct CoverLookup {
+    shared: Arc<Mutex<CoverShared>>,
+    req_tx: Sender<()>,
+}
+
+impl CoverLookup {
+    fn spawn(wake: Sender<()>) -> Self {
+        let shared = Arc::new(Mutex::new(CoverShared::default()));
+        let worker_shared = shared.clone();
+        let (req_tx, req_rx) = bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("discord-cover".into())
+            .spawn(move || {
+                let agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_secs(5)))
+                    .user_agent("music-cli/0.3.1")
+                    .build()
+                    .new_agent();
+                while req_rx.recv().is_ok() {
+                    loop {
+                        let req = {
+                            let mut guard = worker_shared.lock().unwrap();
+                            let Some(req) = guard.pending.take() else {
+                                break;
+                            };
+                            guard.in_flight = Some(req.key.clone());
+                            req
+                        };
+                        let found = lookup_cover_url(&agent, &req);
+                        let mut guard = worker_shared.lock().unwrap();
+                        if guard.cache.len() >= MAX_COVER_CACHE {
+                            guard.cache.clear();
+                        }
+                        guard.cache.insert(req.key, found);
+                        guard.in_flight = None;
+                        drop(guard);
+                        let _ = wake.try_send(());
+                    }
+                }
+            });
+        Self { shared, req_tx }
+    }
+
+    fn resolve(&self, activity: &Activity) -> Option<String> {
+        if activity.cover_url.is_some() {
+            return activity.cover_url.clone();
+        }
+        let req = cover_request_for(activity)?;
+        let mut guard = self.shared.lock().unwrap();
+        if let Some(cached) = guard.cache.get(&req.key) {
+            return cached.clone();
+        }
+        if guard.in_flight.as_ref() != Some(&req.key)
+            && guard.pending.as_ref().map(|p| &p.key) != Some(&req.key)
+        {
+            guard.pending = Some(req);
+            let _ = self.req_tx.try_send(());
+        }
+        None
+    }
+}
+
+fn cover_request_for(activity: &Activity) -> Option<CoverRequest> {
+    if activity.cover_url.is_some() {
+        return None;
+    }
+    let artist = activity.artist.trim();
+    let title = activity.title.trim();
+    if artist.is_empty() || title.is_empty() || artist.starts_with("RADIO · ") {
+        return None;
+    }
+    let album_raw = activity.album.trim();
+    let album = if album_raw.eq_ignore_ascii_case("Radio") {
+        ""
+    } else {
+        album_raw
+    };
+    Some(CoverRequest {
+        key: (
+            artist.to_lowercase(),
+            album.to_lowercase(),
+            title.to_lowercase(),
+        ),
+        artist: artist.to_owned(),
+        album: album.to_owned(),
+        title: title.to_owned(),
+    })
+}
+
+fn lookup_cover_url(agent: &ureq::Agent, req: &CoverRequest) -> Option<String> {
+    let song_query = format!("{} {}", req.artist, req.title);
+    if let Some(url) = fetch_itunes_cover(agent, &song_query, "song", &req.artist, &req.title)
+        .or_else(|| {
+            fetch_deezer_cover(
+                agent,
+                "https://api.deezer.com/search",
+                &song_query,
+                &req.artist,
+                &req.title,
+            )
+        })
+    {
+        return Some(url);
+    }
+    if !req.album.is_empty() {
+        let album_query = format!("{} {}", req.artist, req.album);
+        return fetch_itunes_cover(agent, &album_query, "album", &req.artist, &req.album).or_else(
+            || {
+                fetch_deezer_cover(
+                    agent,
+                    "https://api.deezer.com/search/album",
+                    &album_query,
+                    &req.artist,
+                    &req.album,
+                )
+            },
+        );
+    }
+    None
+}
+
+fn fetch_itunes_cover(
+    agent: &ureq::Agent,
+    query: &str,
+    entity: &str,
+    artist: &str,
+    target: &str,
+) -> Option<String> {
+    let mut url = Url::parse("https://itunes.apple.com/search").ok()?;
+    url.query_pairs_mut()
+        .append_pair("media", "music")
+        .append_pair("entity", entity)
+        .append_pair("limit", "5")
+        .append_pair("term", query);
+    let mut resp = agent.get(url.as_str()).call().ok()?;
+    let json: Value = resp.body_mut().read_json().ok()?;
+    parse_itunes_cover_url(&json, artist, target)
+}
+
+fn parse_itunes_cover_url(json: &Value, artist: &str, target: &str) -> Option<String> {
+    let results = json.get("results")?.as_array()?;
+    let artist_tokens = normalized_tokens(artist);
+    let target_tokens = normalized_tokens(target);
+    let mut first_valid = None;
+
+    for item in results {
+        let Some(raw_art) = item.get("artworkUrl100").and_then(Value::as_str) else {
+            continue;
+        };
+        let upgraded = raw_art.replace("100x100bb", "600x600bb");
+        if !is_valid_image_url(&upgraded) {
+            continue;
+        }
+        if first_valid.is_none() {
+            first_valid = Some(upgraded.clone());
+        }
+        let item_artist = item
+            .get("artistName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let item_title = item
+            .get("trackName")
+            .or_else(|| item.get("collectionName"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if tokens_overlap(&artist_tokens, item_artist) || tokens_overlap(&target_tokens, item_title)
+        {
+            return Some(upgraded);
+        }
+    }
+    if artist_tokens.is_empty() && target_tokens.is_empty() {
+        first_valid
+    } else {
+        None
+    }
+}
+
+fn fetch_deezer_cover(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    query: &str,
+    artist: &str,
+    target: &str,
+) -> Option<String> {
+    let mut url = Url::parse(endpoint).ok()?;
+    url.query_pairs_mut()
+        .append_pair("limit", "5")
+        .append_pair("q", query);
+    let mut resp = agent.get(url.as_str()).call().ok()?;
+    let json: Value = resp.body_mut().read_json().ok()?;
+    parse_deezer_cover_url(&json, artist, target)
+}
+
+fn parse_deezer_cover_url(json: &Value, artist: &str, target: &str) -> Option<String> {
+    let results = json.get("data")?.as_array()?;
+    let artist_tokens = normalized_tokens(artist);
+    let target_tokens = normalized_tokens(target);
+    let mut first_valid = None;
+
+    for item in results {
+        let art = item
+            .get("album")
+            .and_then(|album| {
+                album
+                    .get("cover_big")
+                    .or_else(|| album.get("cover_medium"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                item.get("cover_big")
+                    .or_else(|| item.get("cover_medium"))
+                    .and_then(Value::as_str)
+            });
+        let Some(raw_art) = art else {
+            continue;
+        };
+        let trimmed = raw_art.trim();
+        if !is_valid_image_url(trimmed) {
+            continue;
+        }
+        if first_valid.is_none() {
+            first_valid = Some(trimmed.to_owned());
+        }
+        let item_artist = item
+            .get("artist")
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let item_title = item.get("title").and_then(Value::as_str).unwrap_or_default();
+        if tokens_overlap(&artist_tokens, item_artist) || tokens_overlap(&target_tokens, item_title)
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if artist_tokens.is_empty() && target_tokens.is_empty() {
+        first_valid
+    } else {
+        None
+    }
+}
+
+fn normalized_tokens(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|token| token.chars().count() >= 2)
+        .collect()
+}
+
+fn tokens_overlap(expected: &[String], candidate: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let cand_tokens = normalized_tokens(candidate);
+    expected
+        .iter()
+        .any(|token| cand_tokens.iter().any(|c| c == token))
 }
 
 struct Session {
@@ -507,6 +841,7 @@ mod tests {
             title: "Song https://example.test/opaque-stream-path".into(),
             artist: "Artist".into(),
             album: "Album token=private-value".into(),
+            cover_url: Some("https://cdn.example.test/cover.jpg".into()),
             start_ms: 1_700_000_000_250,
             duration_ms: Some(84_000),
         };
@@ -518,8 +853,108 @@ mod tests {
         assert_eq!(payload["state"], "Artist · Album token=[redacted]");
         assert_eq!(payload["timestamps"]["start"], 1_700_000_000_u64);
         assert_eq!(payload["timestamps"]["end"], 1_700_000_084_u64);
+        assert_eq!(
+            payload["assets"]["large_image"],
+            "https://cdn.example.test/cover.jpg"
+        );
+        assert_eq!(payload["assets"]["large_text"], "Album token=[redacted]");
         assert!(!message.to_string().contains("opaque-stream-path"));
         assert!(activity_message(8, None)["args"]["activity"].is_null());
+    }
+
+    #[test]
+    fn activity_uses_fallback_asset_and_skips_radio_or_short_large_text() {
+        let activity = Activity {
+            title: "X".into(),
+            artist: "RADIO · US".into(),
+            album: "Radio".into(),
+            cover_url: None,
+            start_ms: 100_000,
+            duration_ms: None,
+        };
+        let payload = activity.payload();
+        assert_eq!(payload["assets"]["large_image"], FALLBACK_IMAGE);
+        assert!(payload["assets"].get("large_text").is_none());
+    }
+
+    #[test]
+    fn image_url_validation_and_cover_request_filtering() {
+        assert!(is_valid_image_url("https://example.com/art.jpg"));
+        assert!(!is_valid_image_url("http://example.com/art.jpg"));
+        assert!(!is_valid_image_url("file:///C:/cover.png"));
+        assert!(!is_valid_image_url("https://user:pass@example.com/art.jpg"));
+        assert!(!is_valid_image_url(&format!(
+            "https://example.com/{}",
+            "a".repeat(250)
+        )));
+
+        let radio = Activity {
+            title: "Nightride FM".into(),
+            artist: "RADIO · US".into(),
+            album: "Radio".into(),
+            cover_url: None,
+            start_ms: 0,
+            duration_ms: None,
+        };
+        assert!(cover_request_for(&radio).is_none());
+
+        let radio_song = Activity {
+            title: "10 To 10".into(),
+            artist: "Ro70, Roman Flügel".into(),
+            album: "Radio".into(),
+            cover_url: None,
+            start_ms: 0,
+            duration_ms: None,
+        };
+        let req = cover_request_for(&radio_song).unwrap();
+        assert!(req.album.is_empty());
+        assert_eq!(req.artist, "Ro70, Roman Flügel");
+    }
+
+    #[test]
+    fn itunes_and_deezer_parsers_extract_valid_artwork() {
+        let itunes = json!({
+            "results": [
+                {
+                    "artistName": "Other Artist",
+                    "trackName": "Other Track",
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/wrong/100x100bb.jpg"
+                },
+                {
+                    "artistName": "Roman Flügel",
+                    "trackName": "10 To 10",
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/right/100x100bb.jpg"
+                }
+            ]
+        });
+        assert_eq!(
+            parse_itunes_cover_url(&itunes, "Ro70, Roman Flügel", "10 To 10").as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/right/600x600bb.jpg")
+        );
+
+        let deezer_song = json!({
+            "data": [{
+                "title": "10 To 10",
+                "artist": { "name": "Roman Flügel" },
+                "album": { "cover_big": "https://cdn-images.dzcdn.net/images/cover/abc/500x500.jpg" }
+            }]
+        });
+        assert_eq!(
+            parse_deezer_cover_url(&deezer_song, "Ro70, Roman Flügel", "10 To 10").as_deref(),
+            Some("https://cdn-images.dzcdn.net/images/cover/abc/500x500.jpg")
+        );
+
+        let deezer_album = json!({
+            "data": [{
+                "title": "Some Album",
+                "artist": { "name": "Artist" },
+                "cover_big": "https://cdn-images.dzcdn.net/images/cover/alb/500x500.jpg"
+            }]
+        });
+        assert_eq!(
+            parse_deezer_cover_url(&deezer_album, "Artist", "Some Album").as_deref(),
+            Some("https://cdn-images.dzcdn.net/images/cover/alb/500x500.jpg")
+        );
     }
 
     #[cfg(windows)]
@@ -603,6 +1038,7 @@ mod tests {
             title: "Test song".into(),
             artist: "Test artist".into(),
             album: String::new(),
+            cover_url: None,
             start_ms: 100_000,
             duration_ms: None,
         };
