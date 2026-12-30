@@ -62,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     terminal.clear()?;
 
     let mut replay = replay.into_iter();
+    let background = core::media_controls::Background::start();
 
     let frame_budget = Duration::from_millis(33); // ~30 fps
     let mut last_tick = Instant::now();
@@ -73,6 +74,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_tick = now;
 
             app.tick(dt);
+            for message in background.diagnostics.try_iter() {
+                app.set_status(message);
+            }
+            for command in background.commands.try_iter().take(64) {
+                app.media_command(command);
+                if app.should_quit {
+                    return Ok(());
+                }
+            }
+            background.publish(app.media_snapshot());
             terminal.draw(|f| ui::draw(f, &mut app))?;
             if app.graphics.prepare_output(terminal.backend_mut())? {
                 terminal.clear()?;
@@ -104,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })();
 
+    drop(background);
     let cleanup = app.graphics.cleanup(terminal.backend_mut());
     if res.is_err() || cleanup.is_err() {
         let _ = ui::terminal_graphics::erase_all(session.protocol, terminal.backend_mut());

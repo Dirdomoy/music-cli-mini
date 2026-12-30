@@ -443,6 +443,7 @@ pub struct ArtRequest {
 pub struct ArtLoaded {
     pub track_id: TrackId,
     pub texture: Arc<CoverTexture>,
+    pub art_file: Option<PathBuf>,
 }
 
 pub fn spawn_art_worker() -> (Sender<ArtRequest>, Receiver<ArtLoaded>) {
@@ -456,10 +457,11 @@ pub fn spawn_art_worker() -> (Sender<ArtRequest>, Receiver<ArtLoaded>) {
                 while let Ok(newer) = req_rx.try_recv() {
                     req = newer;
                 }
-                let tex = load_cover_for_source(req.track_id, &req.source);
+                let (tex, art_file) = load_cover_for_source(req.track_id, &req.source);
                 let _ = res_tx.send(ArtLoaded {
                     track_id: req.track_id,
                     texture: Arc::new(tex),
+                    art_file,
                 });
             }
         })
@@ -468,27 +470,70 @@ pub fn spawn_art_worker() -> (Sender<ArtRequest>, Receiver<ArtLoaded>) {
     (req_tx, res_rx)
 }
 
-fn load_cover_for_source(track_id: TrackId, source: &TrackSource) -> CoverTexture {
-    match source {
+fn load_cover_for_source(
+    track_id: TrackId,
+    source: &TrackSource,
+) -> (CoverTexture, Option<PathBuf>) {
+    let loaded = match source {
         TrackSource::Local(path) => {
-            if let Some(img) = load_embedded_picture(path).or_else(|| load_folder_picture(path)) {
-                return CoverTexture::from_image(track_id, &img);
-            }
+            load_embedded_picture(path).or_else(|| load_folder_picture(path))
         }
         TrackSource::HttpVod {
             cover_url: Some(url),
             ..
-        } => {
-            if let Some(img) = load_http_picture(url) {
-                return CoverTexture::from_image(track_id, &img);
-            }
-        }
+        } => load_http_picture(url),
         TrackSource::HttpVod {
             cover_url: None, ..
         }
-        | TrackSource::LiveStream { .. } => {}
+        | TrackSource::LiveStream { .. } => None,
+    };
+    if let Some(img) = loaded {
+        let cached = write_media_art_cache(track_id, &img);
+        return (CoverTexture::from_image(track_id, &img), cached);
     }
-    CoverTexture::procedural(track_id)
+    (CoverTexture::procedural(track_id), None)
+}
+
+fn write_media_art_cache(track_id: TrackId, img: &DynamicImage) -> Option<PathBuf> {
+    let dir = crate::config::app_data_dir().join("media-art");
+    std::fs::create_dir_all(&dir).ok()?;
+    let target = dir.join(format!("cover_{track_id:016x}.png"));
+    let thumb = if img.width().max(img.height()) > 512 {
+        img.resize(512, 512, FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let tmp = dir.join(format!("cover_{track_id:016x}.tmp.png"));
+    thumb.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+    let _ = std::fs::remove_file(&target);
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    prune_media_art_cache(&dir, &target, 4);
+    Some(target)
+}
+
+fn prune_media_art_cache(dir: &Path, keep: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path != keep)
+        .map(|path| {
+            let mtime = path
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (mtime, path)
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files.into_iter().skip(max_files.saturating_sub(1)) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn load_http_picture(url: &str) -> Option<DynamicImage> {

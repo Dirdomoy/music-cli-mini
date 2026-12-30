@@ -6,6 +6,7 @@
 - Локальная медиатека (FLAC, WAV, ALAC, MP3, OGG, Opus, AAC/M4A, WASAPI Shared/Exclusive)
 - YouTube Music и интернет-радио
 - **Discord Rich Presence** (портировано из `v0.5.0`) с автоматическим поиском обложек альбомов
+- **Windows SMTC** (портировано из `main`): отображение трека и обложки в медиа-виджете Windows 11 / Muelle, управление аппаратными медиа-клавишами и перемоткой из виджета
 
 ![music-cli demo](assets/demo.gif)
 

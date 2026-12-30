@@ -563,8 +563,49 @@ impl App {
     pub(super) fn handle_seek_completed(&mut self, request_id: RequestId) {
         if self.transport.pending_seek == Some(request_id) {
             self.transport.pending_seek = None;
+            self.media_seek_serial += 1;
             self.prime_next_track();
         }
+    }
+
+    pub(super) fn media_entry(&self) -> Option<&QueueEntry> {
+        self.queue
+            .current()
+            .filter(|entry| self.snapshot.track_id == Some(entry.track_id))
+    }
+
+    pub(super) fn seek_for_media(&mut self, track_id: &str, position_ms: u64) {
+        if self
+            .media_snapshot()
+            .accepts_position(track_id, position_ms)
+        {
+            self.seek_to_ms(position_ms);
+        }
+    }
+
+    pub(super) fn control_pause(&mut self, paused: Option<bool>) {
+        match (self.snapshot.state, paused) {
+            (TransportState::Playing, Some(true) | None) => {
+                let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(true));
+            }
+            (TransportState::Paused, Some(false) | None) => {
+                let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(false));
+            }
+            (TransportState::Stopped, Some(false) | None) => {
+                self.play_or_restart_queue();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn stop_from_media(&mut self) {
+        self.revoke_prime();
+        self.queue.revision += 1;
+        self.ytm.reset_mix();
+        self.transport = Transport::default();
+        self.pending_stream_meta = None;
+        self.snapshot.state = TransportState::Stopped;
+        let _ = self.audio.cmd_tx.send(AudioCommand::Stop);
     }
 
     pub(super) fn refresh_prime_after_output_change(&mut self) {

@@ -17,6 +17,7 @@ use crate::core::discord_rpc::DiscordPresence;
 use crate::core::fft::AudioAnalyzer;
 use crate::core::library::{LibraryEvent, index::deduplicate_roots};
 use crate::core::lyrics::{LyricsLoaded, LyricsRequest, LyricsState, spawn_lyrics_worker};
+use crate::core::media_controls::{Command as MediaCommand, PlaybackStatus, Snapshot as MediaSnapshot};
 use crate::core::queue::{QueueSource, QueueState};
 use crate::core::stream::youtube::{
     ResolveRequest, ResolveResponse, StreamRequest, StreamResult, find_js_runtime, find_yt_dlp,
@@ -68,6 +69,8 @@ pub struct App {
     pub art_req_tx: Sender<ArtRequest>,
     pub art_res_rx: Receiver<ArtLoaded>,
     pub loaded_art_track: Option<TrackId>,
+    pub loaded_art_file: Option<PathBuf>,
+    media_seek_serial: u64,
 
     pub lyrics: LyricsState,
     pub lyrics_req_tx: Sender<LyricsRequest>,
@@ -191,6 +194,8 @@ impl App {
             art_req_tx,
             art_res_rx,
             loaded_art_track: None,
+            loaded_art_file: None,
+            media_seek_serial: 0,
             lyrics: LyricsState::Idle,
             lyrics_req_tx,
             lyrics_res_rx,
@@ -458,6 +463,7 @@ impl App {
             && self.loaded_art_track != Some(tid)
         {
             self.loaded_art_track = Some(tid);
+            self.loaded_art_file = None;
             if let Some(meta) = self.current_track().cloned() {
                 let _ = self.art_req_tx.try_send(ArtRequest {
                     track_id: tid,
@@ -478,6 +484,7 @@ impl App {
             {
                 self.cover
                     .set_texture(loaded.texture, self.config.transition_particles);
+                self.loaded_art_file = loaded.art_file;
             }
         }
 
@@ -1045,6 +1052,63 @@ impl App {
         self.refresh_discord();
         self.persist_config();
         Ok(())
+    }
+
+    pub fn media_snapshot(&self) -> MediaSnapshot {
+        let entry = self.media_entry();
+        let metadata = entry.and_then(|_| self.current_track());
+        let can_seek = self.snapshot.seekable
+            && matches!(
+                self.snapshot.state,
+                TransportState::Playing | TransportState::Paused
+            )
+            && entry.is_some_and(|entry| !matches!(entry.source, QueueSource::Radio(_)));
+        let selection_can_play = match self.active_tab {
+            SourceTab::Local => self
+                .local_rows
+                .get(self.selected_idx)
+                .is_some_and(|row| row.track.is_some()),
+            SourceTab::Radio => self.radio_stations.get(self.radio_selected).is_some(),
+            SourceTab::YouTube => matches!(self.ytm.selected(), Some(YtmItem::Track { .. })),
+        };
+        MediaSnapshot {
+            track_id: entry.map(|entry| entry.id.media_track_id()),
+            title: metadata.map_or_else(String::new, |meta| meta.title.clone()),
+            artist: metadata.map_or_else(String::new, |meta| meta.artist.clone()),
+            album: metadata.map_or_else(String::new, |meta| meta.album.clone()),
+            art_file: entry.and_then(|_| self.loaded_art_file.clone()),
+            duration_ms: entry.and(self.snapshot.duration_ms),
+            position_ms: entry.map_or(0, |_| self.snapshot.position_ms),
+            status: match self.snapshot.state {
+                TransportState::Playing => PlaybackStatus::Playing,
+                TransportState::Paused => PlaybackStatus::Paused,
+                TransportState::Stopped | TransportState::Buffering => PlaybackStatus::Stopped,
+            },
+            can_seek,
+            can_next: self.queue.next(self.config.repeat, false).is_some(),
+            can_previous: self.queue.previous().is_some()
+                || (can_seek && self.snapshot.position_ms > 3000),
+            can_play: self.queue.current().is_some() || selection_can_play,
+            can_pause: matches!(
+                self.snapshot.state,
+                TransportState::Playing | TransportState::Paused
+            ),
+            seek_serial: self.media_seek_serial,
+        }
+    }
+
+    pub fn media_command(&mut self, command: MediaCommand) {
+        match command {
+            MediaCommand::Play => self.control_pause(Some(false)),
+            MediaCommand::Pause => self.control_pause(Some(true)),
+            MediaCommand::Next => self.next_track(),
+            MediaCommand::Previous => self.prev_track(),
+            MediaCommand::Stop => self.stop_from_media(),
+            MediaCommand::SetPosition {
+                track_id,
+                position_ms,
+            } => self.seek_for_media(&track_id, position_ms),
+        }
     }
 
     pub fn shutdown(&mut self) -> Option<&str> {
